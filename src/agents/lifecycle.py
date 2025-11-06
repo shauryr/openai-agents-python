@@ -62,7 +62,17 @@ class RunHooksBase(Generic[TContext, TAgent]):
         agent: TAgent,
         tool: Tool,
     ) -> None:
-        """Called immediately before a local tool is invoked."""
+        """Called when a tool is invoked.
+
+        For local tools (FunctionTool, ComputerTool, LocalShellTool), this is called immediately
+        before the tool executes.
+
+        For hosted tools (CodeInterpreterTool, FileSearchTool, WebSearchTool, ImageGenerationTool,
+        HostedMCPTool), this is called when the tool call is detected in the response from the API.
+        Since hosted tools execute server-side, both on_tool_start and on_tool_end are triggered
+        in quick succession when the response is processed, providing visibility into hosted tool
+        execution.
+        """
         pass
 
     async def on_tool_end(
@@ -72,7 +82,15 @@ class RunHooksBase(Generic[TContext, TAgent]):
         tool: Tool,
         result: str,
     ) -> None:
-        """Called immediately after a local tool is invoked."""
+        """Called when a tool invocation completes.
+
+        For local tools (FunctionTool, ComputerTool, LocalShellTool), this is called immediately
+        after the tool executes with the actual result.
+
+        For hosted tools (CodeInterpreterTool, FileSearchTool, WebSearchTool, ImageGenerationTool,
+        HostedMCPTool), this is called when the tool call result is detected in the response from
+        the API. The result parameter contains the output from the hosted tool execution.
+        """
         pass
 
 
@@ -113,7 +131,17 @@ class AgentHooksBase(Generic[TContext, TAgent]):
         agent: TAgent,
         tool: Tool,
     ) -> None:
-        """Called immediately before a local tool is invoked."""
+        """Called when a tool is invoked.
+
+        For local tools (FunctionTool, ComputerTool, LocalShellTool), this is called immediately
+        before the tool executes.
+
+        For hosted tools (CodeInterpreterTool, FileSearchTool, WebSearchTool, ImageGenerationTool,
+        HostedMCPTool), this is called when the tool call is detected in the response from the API.
+        Since hosted tools execute server-side, both on_tool_start and on_tool_end are triggered
+        in quick succession when the response is processed, providing visibility into hosted tool
+        execution.
+        """
         pass
 
     async def on_tool_end(
@@ -123,7 +151,15 @@ class AgentHooksBase(Generic[TContext, TAgent]):
         tool: Tool,
         result: str,
     ) -> None:
-        """Called immediately after a local tool is invoked."""
+        """Called when a tool invocation completes.
+
+        For local tools (FunctionTool, ComputerTool, LocalShellTool), this is called immediately
+        after the tool executes with the actual result.
+
+        For hosted tools (CodeInterpreterTool, FileSearchTool, WebSearchTool, ImageGenerationTool,
+        HostedMCPTool), this is called when the tool call result is detected in the response from
+        the API. The result parameter contains the output from the hosted tool execution.
+        """
         pass
 
     async def on_llm_start(

@@ -75,15 +75,19 @@ from .models.interface import ModelTracing
 from .run_context import RunContextWrapper, TContext
 from .stream_events import RunItemStreamEvent, StreamEvent
 from .tool import (
+    CodeInterpreterTool,
     ComputerTool,
     ComputerToolSafetyCheckData,
+    FileSearchTool,
     FunctionTool,
     FunctionToolResult,
     HostedMCPTool,
+    ImageGenerationTool,
     LocalShellCommandRequest,
     LocalShellTool,
     MCPToolApprovalRequest,
     Tool,
+    WebSearchTool,
 )
 from .tool_context import ToolContext
 from .tool_guardrails import (
@@ -164,6 +168,24 @@ class ToolRunLocalShellCall:
 
 
 @dataclass
+class ToolRunHostedTool:
+    """Represents a hosted tool call detected in the response.
+
+    Used to trigger hooks for visibility into hosted tool execution (file_search, web_search,
+    code_interpreter, image_generation, mcp).
+    """
+
+    tool_call: (
+        ResponseFileSearchToolCall
+        | ResponseFunctionWebSearch
+        | ResponseCodeInterpreterToolCall
+        | ImageGenerationCall
+        | McpCall
+    )
+    tool: FileSearchTool | WebSearchTool | CodeInterpreterTool | ImageGenerationTool | HostedMCPTool
+
+
+@dataclass
 class ProcessedResponse:
     new_items: list[RunItem]
     handoffs: list[ToolRunHandoff]
@@ -172,6 +194,7 @@ class ProcessedResponse:
     local_shell_calls: list[ToolRunLocalShellCall]
     tools_used: list[str]  # Names of all tools used, including hosted tools
     mcp_approval_requests: list[ToolRunMCPApprovalRequest]  # Only requests with callbacks
+    hosted_tools: list[ToolRunHostedTool]  # Hosted tools for hook triggering
 
     def has_tools_or_approvals_to_run(self) -> bool:
         # Handoffs, functions and computer actions need local processing
@@ -267,11 +290,13 @@ class RunImpl:
         new_step_items: list[RunItem] = []
         new_step_items.extend(processed_response.new_items)
 
-        # First, lets run the tool calls - function tools, computer actions, and local shell calls
+        # First, lets run the tool calls - function tools, computer actions, local shell calls,
+        # and trigger hooks for hosted tools
         (
             (function_results, tool_input_guardrail_results, tool_output_guardrail_results),
             computer_results,
             local_shell_results,
+            _,  # hosted tools don't return results (hooks only)
         ) = await asyncio.gather(
             cls.execute_function_tool_calls(
                 agent=agent,
@@ -293,6 +318,12 @@ class RunImpl:
                 hooks=hooks,
                 context_wrapper=context_wrapper,
                 config=run_config,
+            ),
+            cls.execute_hosted_tool_calls(
+                agent=agent,
+                tool_runs=processed_response.hosted_tools,
+                hooks=hooks,
+                context_wrapper=context_wrapper,
             ),
         )
         new_step_items.extend([result.run_item for result in function_results])
@@ -432,6 +463,7 @@ class RunImpl:
         computer_actions = []
         local_shell_calls = []
         mcp_approval_requests = []
+        hosted_tools = []
         tools_used: list[str] = []
         handoff_map = {handoff.tool_name: handoff for handoff in handoffs}
         function_map = {tool.name: tool for tool in all_tools if isinstance(tool, FunctionTool)}
@@ -439,11 +471,24 @@ class RunImpl:
         local_shell_tool = next(
             (tool for tool in all_tools if isinstance(tool, LocalShellTool)), None
         )
+        # Maps for hosted tools
         hosted_mcp_server_map = {
             tool.tool_config["server_label"]: tool
             for tool in all_tools
             if isinstance(tool, HostedMCPTool)
         }
+        file_search_tool = next(
+            (tool for tool in all_tools if isinstance(tool, FileSearchTool)), None
+        )
+        web_search_tool = next(
+            (tool for tool in all_tools if isinstance(tool, WebSearchTool)), None
+        )
+        code_interpreter_tool = next(
+            (tool for tool in all_tools if isinstance(tool, CodeInterpreterTool)), None
+        )
+        image_generation_tool = next(
+            (tool for tool in all_tools if isinstance(tool, ImageGenerationTool)), None
+        )
 
         for output in response.output:
             if isinstance(output, ResponseOutputMessage):
@@ -451,9 +496,13 @@ class RunImpl:
             elif isinstance(output, ResponseFileSearchToolCall):
                 items.append(ToolCallItem(raw_item=output, agent=agent))
                 tools_used.append("file_search")
+                if file_search_tool:
+                    hosted_tools.append(ToolRunHostedTool(tool_call=output, tool=file_search_tool))
             elif isinstance(output, ResponseFunctionWebSearch):
                 items.append(ToolCallItem(raw_item=output, agent=agent))
                 tools_used.append("web_search")
+                if web_search_tool:
+                    hosted_tools.append(ToolRunHostedTool(tool_call=output, tool=web_search_tool))
             elif isinstance(output, ResponseReasoningItem):
                 items.append(ReasoningItem(raw_item=output, agent=agent))
             elif isinstance(output, ResponseComputerToolCall):
@@ -500,12 +549,26 @@ class RunImpl:
             elif isinstance(output, McpCall):
                 items.append(ToolCallItem(raw_item=output, agent=agent))
                 tools_used.append("mcp")
+                if output.server_label in hosted_mcp_server_map:
+                    hosted_tools.append(
+                        ToolRunHostedTool(
+                            tool_call=output, tool=hosted_mcp_server_map[output.server_label]
+                        )
+                    )
             elif isinstance(output, ImageGenerationCall):
                 items.append(ToolCallItem(raw_item=output, agent=agent))
                 tools_used.append("image_generation")
+                if image_generation_tool:
+                    hosted_tools.append(
+                        ToolRunHostedTool(tool_call=output, tool=image_generation_tool)
+                    )
             elif isinstance(output, ResponseCodeInterpreterToolCall):
                 items.append(ToolCallItem(raw_item=output, agent=agent))
                 tools_used.append("code_interpreter")
+                if code_interpreter_tool:
+                    hosted_tools.append(
+                        ToolRunHostedTool(tool_call=output, tool=code_interpreter_tool)
+                    )
             elif isinstance(output, LocalShellCall):
                 items.append(ToolCallItem(raw_item=output, agent=agent))
                 tools_used.append("local_shell")
@@ -583,6 +646,7 @@ class RunImpl:
             local_shell_calls=local_shell_calls,
             tools_used=tools_used,
             mcp_approval_requests=mcp_approval_requests,
+            hosted_tools=hosted_tools,
         )
 
     @classmethod
@@ -733,6 +797,113 @@ class RunImpl:
         )
 
         return await func_tool.on_invoke_tool(tool_context, tool_call.arguments)
+
+    @classmethod
+    def _extract_hosted_tool_result(
+        cls,
+        tool_call: (
+            ResponseFileSearchToolCall
+            | ResponseFunctionWebSearch
+            | ResponseCodeInterpreterToolCall
+            | ImageGenerationCall
+            | McpCall
+        ),
+    ) -> str:
+        """Extract the result/output from a hosted tool call for hook visibility."""
+        # Different hosted tools store their results in different fields
+        if isinstance(tool_call, ResponseFileSearchToolCall):
+            # FileSearch has results field
+            if hasattr(tool_call, "results") and tool_call.results:
+                return str(tool_call.results)
+            return "File search completed"
+        elif isinstance(tool_call, ResponseFunctionWebSearch):
+            # WebSearch doesn't expose results in the current API
+            return "Web search completed"
+        elif isinstance(tool_call, ResponseCodeInterpreterToolCall):
+            # CodeInterpreter has outputs field
+            if hasattr(tool_call, "outputs") and tool_call.outputs:
+                return str(tool_call.outputs)
+            return "Code interpreter completed"
+        elif isinstance(tool_call, ImageGenerationCall):
+            # ImageGeneration has result field
+            if hasattr(tool_call, "result") and tool_call.result:
+                return str(tool_call.result)
+            return "Image generation completed"
+        elif isinstance(tool_call, McpCall):
+            # MCP has output field
+            if hasattr(tool_call, "output") and tool_call.output:
+                return str(tool_call.output)
+            elif hasattr(tool_call, "error") and tool_call.error:
+                return f"Error: {tool_call.error}"
+            return "MCP tool completed"
+        else:
+            return "Hosted tool completed"
+
+    @classmethod
+    async def execute_hosted_tool_calls(
+        cls,
+        *,
+        agent: Agent[TContext],
+        tool_runs: list[ToolRunHostedTool],
+        hooks: RunHooks[TContext],
+        context_wrapper: RunContextWrapper[TContext],
+    ) -> None:
+        """Execute hooks for hosted tools. Hosted tools are already executed server-side,
+        so we only trigger hooks for visibility into their execution."""
+
+        async def run_hooks_for_hosted_tool(tool_run: ToolRunHostedTool) -> None:
+            """Trigger on_tool_start and on_tool_end hooks for a single hosted tool."""
+            # Create a tool context for the hooks
+            # For hosted tools, we manually create ToolContext since they don't have
+            # the same structure as ResponseFunctionToolCall
+            call_id = getattr(tool_run.tool_call, "id", "unknown")
+
+            # Extract tool name - different for MCP tools
+            if isinstance(tool_run.tool_call, McpCall):
+                tool_name = f"{tool_run.tool.name}:{tool_run.tool_call.name}"
+                tool_arguments = tool_run.tool_call.arguments or "{}"
+            else:
+                tool_name = tool_run.tool.name
+                tool_arguments = "{}"  # Hosted tools don't expose arguments in the same way
+
+            # Create ToolContext manually for hosted tools
+            base_values: dict[str, Any] = {
+                f.name: getattr(context_wrapper, f.name)
+                for f in dataclasses.fields(RunContextWrapper)
+                if f.init
+            }
+            tool_context = ToolContext(
+                tool_name=tool_name,
+                tool_call_id=call_id,
+                tool_arguments=tool_arguments,
+                **base_values,
+            )
+
+            # Trigger on_tool_start hooks
+            await asyncio.gather(
+                hooks.on_tool_start(tool_context, agent, tool_run.tool),
+                (
+                    agent.hooks.on_tool_start(tool_context, agent, tool_run.tool)
+                    if agent.hooks
+                    else _coro.noop_coroutine()
+                ),
+            )
+
+            # Extract the result from the hosted tool call
+            result = cls._extract_hosted_tool_result(tool_run.tool_call)
+
+            # Trigger on_tool_end hooks
+            await asyncio.gather(
+                hooks.on_tool_end(tool_context, agent, tool_run.tool, result),
+                (
+                    agent.hooks.on_tool_end(tool_context, agent, tool_run.tool, result)
+                    if agent.hooks
+                    else _coro.noop_coroutine()
+                ),
+            )
+
+        # Run hooks for all hosted tools in parallel
+        await asyncio.gather(*[run_hooks_for_hosted_tool(tool_run) for tool_run in tool_runs])
 
     @classmethod
     async def execute_function_tool_calls(
